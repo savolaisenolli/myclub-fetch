@@ -32,6 +32,14 @@ Cloudflare-asetuksia työkalu toimii pelkästään paikallisesti (SQLite + Markd
 - **Laskut** (avoimet + maksetut)
 - **Ilmoittautumiset** (`/flow/courses`)
 
+## Tietokanta säilyy ja päivittyy
+Kanta **ei tyhjene** ajojen välissä. Tapahtumat, tiedotteet ja laskut **kertyvät**
+(lisätään avaimella; vanhat säilyvät ja muuttuneet päivittyvät — esim. lasku
+avoin→maksettu). Avoimet ilmoittautumiset ovat nykytilaa, joten ne **korvataan**
+joka ajolla. Näin kantaan rakentuu historia, vaikka myClub näyttäisi vain
+nykyhetken listan. myClub ei tarjoa syvää menneisyyshistoriaa, joten alkutäyttö =
+ensimmäinen ajo; `--full` (tai `MYCLUB_FULL_SYNC=1`) hakee saman näkyvän listan.
+
 ## Käyttöönotto
 
 1. **Kopioi asetukset:**

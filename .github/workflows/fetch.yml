@@ -5,7 +5,12 @@ on:
   schedule:
     # Cron on UTC:ssä. Suomi = UTC+2 (talvi) / UTC+3 (kesä). Säädä haluamaksesi.
     - cron: "0 15 * * *"   # kerran päivässä, talvella klo 17
-  workflow_dispatch: {}      # manuaalinen laukaisu GitHubin UI:sta
+  workflow_dispatch:
+    inputs:
+      full:
+        description: "Täyshaku (kerää kaiken näkyvän; myClub ei tarjoa syvää historiaa)"
+        type: boolean
+        default: false
 
 jobs:
   fetch:
@@ -28,6 +33,7 @@ jobs:
           MYCLUB_USERNAME: ${{ secrets.MYCLUB_USERNAME }}
           MYCLUB_PASSWORD: ${{ secrets.MYCLUB_PASSWORD }}
           MYCLUB_MEMBER: ${{ secrets.MYCLUB_MEMBER }}
+          MYCLUB_FULL_SYNC: ${{ (github.event_name == 'workflow_dispatch' && inputs.full) && '1' || '0' }}
         run: python fetch_myclub.py
 
       - name: Vie Cloudflare D1:een (valinnainen)

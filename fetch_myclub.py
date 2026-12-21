@@ -1,26 +1,22 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-Hakee seuran jäsenen tiedot myClubista (Suomisport/myClub-portaali) ja tallentaa
-ne paikallisesti. Toimii minkä tahansa seuran myClub-sivustolla: aseta seurasi
-myClub-osoite ympäristömuuttujana (ks. .env.example).
+Hakee seuran jäsenen tiedot myClubista ja tallentaa ne paikallisesti. Toimii minkä
+tahansa seuran myClub-sivustolla: seuran osoite annetaan ympäristömuuttujana.
 
 Lähde: https://<seura>.myclub.fi (kirjautunut istunto)
 Osiot:
-  - Tapahtumat      lista /flow/events + tarkat ajat /flow/events/details?ids=...
-  - Tiedotteet      /flow/notifications
-  - Laskut          /flow/invoices (avoimet) + /flow/invoices/paid (maksetut)
+  - Tapahtumat     lista /flow/events + tarkat ajat /flow/events/details?ids=...
+  - Tiedotteet     /flow/notifications
+  - Laskut         /flow/invoices (avoimet) + /flow/invoices/paid (maksetut)
   - Ilmoittautumiset /flow/courses
 
 Kirjautuminen (Rails/Authlogic -tyylinen lomake member-subdomainilla):
   GET  /flow/login          -> authenticity_token (CSRF)
   POST /flow/user_session   kentät user_session[email], user_session[password], authenticity_token
 
-Asetukset .env-tiedostosta (samassa kansiossa) tai ympäristömuuttujista:
-  MYCLUB_BASE      Seuran myClub-osoite, esim. https://seura.myclub.fi
-  MYCLUB_USERNAME  myClub-sähköposti
-  MYCLUB_PASSWORD  myClub-salasana
-  MYCLUB_MEMBER    (valinnainen) jäsenen nimi raportin otsikkoon
+Asetukset .env-tiedostosta / ympäristöstä: MYCLUB_BASE (seuran osoite),
+MYCLUB_USERNAME, MYCLUB_PASSWORD, MYCLUB_MEMBER (valinnainen, otsikkoon).
 Skripti ei koskaan tulosta salasanaa.
 
 Tallennus:
@@ -29,10 +25,6 @@ Tallennus:
   - export/kooste.md     (ihmisluettava kooste)
   - raw/<osio>.html      (raaka HTML, jos MYCLUB_DUMP_RAW=1; .gitignore)
 
-Huom: skripti hakee kirjautuneen tilin aktiivisen jäsenen tiedot kyseisessä
-seurassa. Jos tililläsi on useampi jäsen samassa seurassa, valitse haluttu jäsen
-myClubissa ensin.
-
 Aja:  ./.venv/bin/python fetch_myclub.py
 """
 import os
@@ -40,8 +32,10 @@ import re
 import sys
 import json
 import html as htmllib
+import hashlib
 import sqlite3
 import datetime as dt
+from contextlib import closing
 
 import requests
 from bs4 import BeautifulSoup
@@ -52,20 +46,25 @@ EXPORT_DIR = os.path.join(HERE, "export")
 RAW_DIR = os.path.join(HERE, "raw")
 
 DUMP_RAW = os.environ.get("MYCLUB_DUMP_RAW", "0") != "0"
-
-# Asetetaan load_config():ssa .env / ympäristömuuttujista.
+# Seuran osoite ja jäsenen nimilabel asetetaan load_config():ssa.
 BASE = ""
 MEMBER_NAME = ""
+
+# Kanta SÄILYY ajojen välissä: tapahtumat, tiedotteet ja laskut päivitetään
+# (upsert) avaimella, vanhat säilyvät -> historia kertyy eteenpäin. Kurssit
+# (avoimet ilmoittautumiset) korvataan joka ajolla. --full / MYCLUB_FULL_SYNC=1
+# on mukana yhdenmukaisuuden vuoksi; myClub näyttää saman nykylistan (ei tarjoa
+# syvää menneisyyshistoriaa), joten alkutäyttö = ensimmäinen ajo.
+FULL_SYNC = (os.environ.get("MYCLUB_FULL_SYNC", "0") != "0") or ("--full" in sys.argv)
 
 WEEKDAYS_FI = ["Maanantai", "Tiistai", "Keskiviikko", "Torstai", "Perjantai",
                "Lauantai", "Sunnuntai"]
 
 
 # --------------------------------------------------------------------------- #
-#  Asetukset / apurit
+#  Apurit
 # --------------------------------------------------------------------------- #
-def load_config():
-    """Palauta (base, member, username, password)."""
+def _read_env_file():
     env = {}
     p = os.path.join(HERE, ".env")
     if os.path.exists(p):
@@ -79,13 +78,17 @@ def load_config():
     for k in ("MYCLUB_BASE", "MYCLUB_USERNAME", "MYCLUB_PASSWORD", "MYCLUB_MEMBER"):
         if os.environ.get(k):
             env[k] = os.environ[k]
+    return env
 
+
+def load_config():
+    """Palauta (base, member, username, password) .env:stä / ympäristöstä."""
+    env = _read_env_file()
     base = (env.get("MYCLUB_BASE") or "").rstrip("/")
     if not base:
         sys.exit("Aseta MYCLUB_BASE (esim. https://seura.myclub.fi). Ks. .env.example.")
     if not base.startswith("http"):
         base = "https://" + base
-
     user = env.get("MYCLUB_USERNAME")
     pw = env.get("MYCLUB_PASSWORD")
     if not user or not pw:
@@ -157,7 +160,7 @@ class Myclub:
         r.raise_for_status()
         token = self._csrf(r.text)
         if not token:
-            sys.exit("Ei saatu authenticity_tokenia myClubin login-sivulta. Tarkista MYCLUB_BASE.")
+            sys.exit("Ei saatu authenticity_tokenia myClubin login-sivulta.")
         self.s.post(
             BASE + "/flow/user_session",
             data={
@@ -251,7 +254,7 @@ def parse_events(mc):
             "month": e.get("month", ""),
             "starts_at": d.get("starts_at", ""),
         })
-    # aikajärjestykseen (varhaisin ensin)
+    # uusin ensin on kalenterille huono; lajitellaan aikajärjestykseen (varhaisin ensin)
     out.sort(key=lambda x: (x["date"] or "9999", x["start"] or ""))
     return out
 
@@ -278,7 +281,13 @@ def parse_notifications(mc):
             ht = clean(head.get_text(" "))
             ht = re.sub(r"^\s*\d{1,2}\.\d{1,2}\.\d{4}\s*\d{0,2}[:.]?\d{0,2}\s*", "", ht)
             sender = ht
-        out.append({"date": _fi_to_iso(date), "sender": sender, "subject": subject, "body": body[:8000]})
+        iso = _fi_to_iso(date)
+        body = body[:8000]
+        # Tiedotteilla ei ole vakaata id:tä -> johdetaan avain sisällöstä.
+        uid = hashlib.sha1(
+            ("%s|%s|%s" % (iso, subject, body[:200])).encode("utf-8")).hexdigest()[:16]
+        out.append({"uid": uid, "date": iso, "sender": sender,
+                    "subject": subject, "body": body})
     out.sort(key=lambda r: r["date"] or "0000", reverse=True)
     return out
 
@@ -326,43 +335,94 @@ def parse_courses(mc):
 # --------------------------------------------------------------------------- #
 #  Tallennus: SQLite
 # --------------------------------------------------------------------------- #
-def init_db(con):
-    con.executescript("""
-    DROP TABLE IF EXISTS events;
-    DROP TABLE IF EXISTS notifications;
-    DROP TABLE IF EXISTS invoices;
-    DROP TABLE IF EXISTS courses;
-    DROP TABLE IF EXISTS meta;
-    CREATE TABLE events (event_id TEXT, name TEXT, group_name TEXT, category TEXT,
-                         venue TEXT, date TEXT, weekday TEXT, start TEXT, end TEXT,
-                         spots TEXT, month TEXT, starts_at TEXT);
-    CREATE TABLE notifications (date TEXT, sender TEXT, subject TEXT, body TEXT);
-    CREATE TABLE invoices (status TEXT, number TEXT, due TEXT, amount TEXT, raw TEXT);
-    CREATE TABLE courses (course_id TEXT, name TEXT, group_name TEXT, category TEXT, month TEXT);
-    CREATE TABLE meta (key TEXT, value TEXT);
-    """)
-    con.commit()
+# Kertyvät taulut (events, notifications, invoices) upsertataan avaimella ->
+# uudet lisätään, muuttuneet päivittyvät, vanhat säilyvät. Kurssit (avoimet
+# ilmoittautumiset) korvataan joka ajolla. Skeemaversion vaihtuessa paikallinen
+# kanta rakennetaan kerran uusiksi (auktoritatiivinen historia on D1:ssä).
+SCHEMA_VERSION = 2
+
+SCHEMA_SQL = """
+CREATE TABLE events (event_id TEXT PRIMARY KEY, name TEXT, group_name TEXT,
+                     category TEXT, venue TEXT, date TEXT, weekday TEXT, start TEXT,
+                     end TEXT, spots TEXT, month TEXT, starts_at TEXT);
+CREATE TABLE notifications (uid TEXT PRIMARY KEY, date TEXT, sender TEXT,
+                            subject TEXT, body TEXT);
+CREATE TABLE invoices (number TEXT PRIMARY KEY, status TEXT, due TEXT,
+                       amount TEXT, raw TEXT);
+CREATE TABLE courses (course_id TEXT, name TEXT, group_name TEXT, category TEXT, month TEXT);
+CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT);
+"""
+
+
+def ensure_schema(con):
+    c = con.cursor()
+    ver = None
+    try:
+        row = c.execute("SELECT value FROM meta WHERE key='schema_version'").fetchone()
+        ver = int(row[0]) if row and str(row[0]).isdigit() else None
+    except sqlite3.Error:
+        ver = None
+    if ver != SCHEMA_VERSION:
+        for t in ("events", "notifications", "invoices", "courses", "meta"):
+            c.execute("DROP TABLE IF EXISTS %s" % t)
+        c.executescript(SCHEMA_SQL)
+        c.execute("INSERT INTO meta (key, value) VALUES ('schema_version', ?)",
+                  (str(SCHEMA_VERSION),))
+        con.commit()
 
 
 def save_db(con, data):
     c = con.cursor()
     for e in data["events"]:
-        c.execute("INSERT INTO events VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+        c.execute("INSERT OR REPLACE INTO events VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
                   (e["id"], e["name"], e["group"], e["category"], e["venue"],
                    e["date"], e["weekday"], e["start"], e["end"], e["spots"],
                    e["month"], e["starts_at"]))
     for n in data["notifications"]:
-        c.execute("INSERT INTO notifications VALUES (?,?,?,?)",
-                  (n["date"], n["sender"], n["subject"], n["body"]))
+        c.execute("INSERT OR REPLACE INTO notifications VALUES (?,?,?,?,?)",
+                  (n["uid"], n["date"], n["sender"], n["subject"], n["body"]))
     for i in data["invoices"]:
-        c.execute("INSERT INTO invoices VALUES (?,?,?,?,?)",
-                  (i["status"], i["number"], i["due"], i["amount"], i["raw"]))
+        if not i["number"]:
+            continue  # ilman numeroa ei vakaata avainta -> ohitetaan
+        c.execute("INSERT OR REPLACE INTO invoices VALUES (?,?,?,?,?)",
+                  (i["number"], i["status"], i["due"], i["amount"], i["raw"]))
+    c.execute("DELETE FROM courses")
     for co in data["courses"]:
         c.execute("INSERT INTO courses VALUES (?,?,?,?,?)",
                   (co["id"], co["name"], co["group"], co["category"], co["month"]))
-    c.execute("INSERT INTO meta VALUES (?,?)", ("last_run", data["fetched_at"]))
-    c.execute("INSERT INTO meta VALUES (?,?)", ("member", MEMBER_NAME))
-    con.commit()
+    c.execute("INSERT OR REPLACE INTO meta VALUES (?,?)", ("last_run", data["fetched_at"]))
+    c.execute("INSERT OR REPLACE INTO meta VALUES (?,?)", ("member", MEMBER_NAME))
+
+
+def write_db(path, data):
+    """Päivitä kanta yhtenä transaktiona (upsert; kanta säilyy). Virheessä
+    edellinen data säilyy koskemattomana."""
+    with closing(sqlite3.connect(path)) as con:
+        ensure_schema(con)
+        with con:
+            save_db(con, data)
+
+
+def load_all(con):
+    """Lue koko kannan sisältö (kaikki kertynyt data) vientejä varten."""
+    events = [{"id": r[0], "name": r[1], "group": r[2], "category": r[3], "venue": r[4],
+               "date": r[5], "weekday": r[6], "start": r[7], "end": r[8], "spots": r[9],
+               "month": r[10], "starts_at": r[11]}
+              for r in con.execute(
+                  "SELECT event_id,name,group_name,category,venue,date,weekday,start,"
+                  "end,spots,month,starts_at FROM events ORDER BY date, start")]
+    notifications = [{"uid": r[0], "date": r[1], "sender": r[2], "subject": r[3], "body": r[4]}
+                     for r in con.execute(
+                         "SELECT uid,date,sender,subject,body FROM notifications "
+                         "ORDER BY date DESC")]
+    invoices = [{"number": r[0], "status": r[1], "due": r[2], "amount": r[3], "raw": r[4]}
+                for r in con.execute(
+                    "SELECT number,status,due,amount,raw FROM invoices ORDER BY due")]
+    courses = [{"id": r[0], "name": r[1], "group": r[2], "category": r[3], "month": r[4]}
+               for r in con.execute(
+                   "SELECT course_id,name,group_name,category,month FROM courses")]
+    return {"events": events, "notifications": notifications,
+            "invoices": invoices, "courses": courses}
 
 
 # --------------------------------------------------------------------------- #
@@ -370,7 +430,8 @@ def save_db(con, data):
 # --------------------------------------------------------------------------- #
 def write_markdown(data):
     otsikko = ("%s — myClub-kooste" % MEMBER_NAME) if MEMBER_NAME else "myClub-kooste"
-    L = ["# %s" % otsikko, "", "_Haettu: %s_" % data["fetched_at"], ""]
+    L = ["# %s" % otsikko, "",
+         "_Haettu: %s_" % data["fetched_at"], ""]
 
     L.append("## Avoimet laskut")
     avoimet = [i for i in data["invoices"] if i["status"] == "avoin"]
@@ -430,11 +491,11 @@ def write_markdown(data):
 def main():
     global BASE, MEMBER_NAME
     BASE, MEMBER_NAME, user, pw = load_config()
-
     mc = Myclub()
     print("Kirjaudutaan myClubiin...")
     mc.login(user, pw)
-    print("Kirjautuminen onnistui.\n")
+    mode = "TÄYSHAKU" if FULL_SYNC else "normaali (kanta säilyy, upsert)"
+    print("Kirjautuminen onnistui. Tila: %s\n" % mode)
 
     fetched_at = dt.datetime.now().strftime("%Y-%m-%d %H:%M")
     data = {"fetched_at": fetched_at, "member": MEMBER_NAME}
@@ -452,20 +513,26 @@ def main():
     data["courses"] = parse_courses(mc)
     print("  ilmoittautumisia=%d" % len(data["courses"]))
 
+    # Tallennus (upsert yhtenä transaktiona; kanta säilyy, virheessä ei muuteta).
     os.makedirs(EXPORT_DIR, exist_ok=True)
-    con = sqlite3.connect(DB_PATH)
-    init_db(con)
-    save_db(con, data)
-    con.close()
-    print("\nTallennettu: %s" % DB_PATH)
+    write_db(DB_PATH, data)
+    print("\nPäivitetty: %s" % DB_PATH)
 
+    # Viennit koko kannan sisällöstä (ei vain tämän ajon uusista riveistä).
+    with closing(sqlite3.connect(DB_PATH)) as con:
+        full = load_all(con)
+    full["fetched_at"] = fetched_at
+    full["member"] = MEMBER_NAME
     with open(os.path.join(EXPORT_DIR, "myclub.json"), "w", encoding="utf-8") as fh:
-        json.dump(data, fh, ensure_ascii=False, indent=2)
+        json.dump(full, fh, ensure_ascii=False, indent=2)
     print("Tallennettu: %s" % os.path.join(EXPORT_DIR, "myclub.json"))
-    p = write_markdown(data)
+    p = write_markdown(full)
     print("Tallennettu: %s" % p)
     print("\nValmis.")
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except (requests.RequestException, ValueError, sqlite3.Error):
+        sys.exit("myClub-haku tai tallennus epäonnistui. Tarkista yhteys ja asetukset.")
