@@ -1,0 +1,8 @@
+# Salaisuudet ja henkilödata — ei versionhallintaan
+.env
+.venv/
+myclub_data.db
+export/
+raw/
+__pycache__/
+*.pyc

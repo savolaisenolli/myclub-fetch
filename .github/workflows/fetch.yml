@@ -1,0 +1,38 @@
+name: myclub-fetch
+
+# Ajastettu haku. Konfigurointi GitHub-secreteillä (ks. README).
+on:
+  schedule:
+    # Cron on UTC:ssä. Suomi = UTC+2 (talvi) / UTC+3 (kesä). Säädä haluamaksesi.
+    - cron: "0 15 * * *"   # kerran päivässä, talvella klo 17
+  workflow_dispatch: {}      # manuaalinen laukaisu GitHubin UI:sta
+
+jobs:
+  fetch:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: Asenna riippuvuudet
+        run: pip install -r requirements.txt
+
+      - name: Hae myClubista
+        env:
+          MYCLUB_BASE: ${{ secrets.MYCLUB_BASE }}
+          MYCLUB_USERNAME: ${{ secrets.MYCLUB_USERNAME }}
+          MYCLUB_PASSWORD: ${{ secrets.MYCLUB_PASSWORD }}
+          MYCLUB_MEMBER: ${{ secrets.MYCLUB_MEMBER }}
+        run: python fetch_myclub.py
+
+      - name: Vie Cloudflare D1:een (valinnainen)
+        env:
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          D1_DATABASE_ID: ${{ secrets.D1_DATABASE_ID }}
+        run: python upload_d1.py
