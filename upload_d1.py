@@ -23,6 +23,8 @@ import sqlite3
 
 import requests
 
+import schema
+
 ACCOUNT = os.environ.get("CLOUDFLARE_ACCOUNT_ID")
 TOKEN = os.environ.get("CLOUDFLARE_API_TOKEN")
 DB_ID = os.environ.get("D1_DATABASE_ID")
@@ -37,25 +39,15 @@ API = ("https://api.cloudflare.com/client/v4/accounts/%s/d1/database/%s/query"
        % (ACCOUNT, DB_ID))
 HEADERS = {"Authorization": "Bearer %s" % TOKEN, "Content-Type": "application/json"}
 
-SCHEMA_VERSION = 2
+# Skeema ja taulujen päivitystapa tulevat schema.py:stä (yksi omistaja).
+SCHEMA_VERSION = schema.SCHEMA_VERSION
 
-# Avaimellinen skeema (sama sarakejärjestys kuin paikallisessa kannassa).
-KEYED_SCHEMA = """
-DROP TABLE IF EXISTS events;
-DROP TABLE IF EXISTS notifications;
-DROP TABLE IF EXISTS invoices;
-DROP TABLE IF EXISTS courses;
-DROP TABLE IF EXISTS meta;
-CREATE TABLE events (event_id TEXT PRIMARY KEY, name TEXT, group_name TEXT, category TEXT, venue TEXT, date TEXT, weekday TEXT, start TEXT, end TEXT, spots TEXT, month TEXT, starts_at TEXT);
-CREATE TABLE notifications (uid TEXT PRIMARY KEY, date TEXT, sender TEXT, subject TEXT, body TEXT);
-CREATE TABLE invoices (number TEXT PRIMARY KEY, status TEXT, due TEXT, amount TEXT, raw TEXT);
-CREATE TABLE courses (course_id TEXT, name TEXT, group_name TEXT, category TEXT, month TEXT);
-CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT);
-"""
+# Avaimellinen skeema (DROP + CREATE), johdettu schema.py:stä.
+KEYED_SCHEMA = schema.drop_create_sql()
 
-UPSERT_TABLES = {"events", "notifications", "invoices", "meta"}
-REPLACE_TABLES = ["courses"]
-INSERT_ORDER = ["events", "notifications", "invoices", "courses", "meta"]
+UPSERT_TABLES = schema.UPSERT_TABLES
+REPLACE_TABLES = schema.REPLACE_TABLES
+INSERT_ORDER = schema.INSERT_ORDER
 
 
 def d1(sql, params=None, allow_error=False):
@@ -88,8 +80,9 @@ def ensure_d1_schema():
 
 
 def insert_table(con, table, upsert=False):
-    cur = con.execute("SELECT * FROM %s" % table)
-    cols = [d[0] for d in cur.description]
+    # Sarakkeet ja järjestys schema.py:stä — ei riippuvuutta SELECT *:n järjestyksestä.
+    cols = schema.TABLE[table].columns
+    cur = con.execute("SELECT %s FROM %s" % (",".join(cols), table))
     rows = cur.fetchall()
     if not rows:
         return 0

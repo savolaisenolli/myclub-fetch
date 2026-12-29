@@ -73,6 +73,33 @@ class PersistTests(unittest.TestCase):
                 ids = {r[0] for r in con.execute("SELECT course_id FROM courses")}
             self.assertEqual(ids, {"8"})  # korvattu, ei kertyvä
 
+    def test_all_sections_roundtrip(self):
+        # Jokaisen osion to_row/from_row-muunnos säilyy kannan läpi (rekisterin vartija).
+        with tempfile.TemporaryDirectory() as folder:
+            db = str(Path(folder) / "m.db")
+            note = {"uid": "abc", "date": "2026-12-15 16:47", "sender": "Valmentaja",
+                    "subject": "Info", "body": "runko"}
+            data = _data(events=[_event("1")], notifications=[note],
+                         invoices=[_invoice("100")],
+                         courses=[{"id": "9", "name": "Kurssi", "group": "Ryhmä A",
+                                   "category": "c", "month": "2026-12"}])
+            fetch_myclub.write_db(db, data)
+            with closing(sqlite3.connect(db)) as con:
+                full = fetch_myclub.load_all(con)
+            self.assertEqual(full["events"][0]["id"], "1")
+            self.assertEqual(full["events"][0]["group"], "Ryhmä A")  # group_name -> group
+            self.assertEqual(full["notifications"][0]["uid"], "abc")
+            self.assertEqual(full["invoices"][0]["number"], "100")
+            self.assertEqual(full["courses"][0]["id"], "9")
+
+    def test_invoice_without_number_skipped(self):
+        with tempfile.TemporaryDirectory() as folder:
+            db = str(Path(folder) / "m.db")
+            fetch_myclub.write_db(db, _data(invoices=[_invoice("")]))
+            with closing(sqlite3.connect(db)) as con:
+                rows = con.execute("SELECT number FROM invoices").fetchall()
+            self.assertEqual(rows, [])  # ilman numeroa ei vakaata avainta -> ohitettu
+
 
 if __name__ == "__main__":
     unittest.main()

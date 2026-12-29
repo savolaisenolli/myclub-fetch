@@ -11,6 +11,13 @@ Osiot:
   - Laskut         /flow/invoices (avoimet) + /flow/invoices/paid (maksetut)
   - Ilmoittautumiset /flow/courses
 
+Rakenne:
+  - schema.py   omistaa taulujen muodon (yksi paikka sarakkeille).
+  - Myclub      hoitaa kirjautumisen ja tarjoaa get_soup / get_events -rajapinnan
+                (hakee, tallentaa raa'an HTML:n ja jäsentää yhdessä paikassa).
+  - SECTIONS    sitoo kunkin osion (parseri + taulu + rivimuunnokset) yhteen, ja
+                koko putki (haku, tallennus, luku) iteroi sitä.
+
 Kirjautuminen (Rails/Authlogic -tyylinen lomake member-subdomainilla):
   GET  /flow/login          -> authenticity_token (CSRF)
   POST /flow/user_session   kentät user_session[email], user_session[password], authenticity_token
@@ -40,6 +47,8 @@ from contextlib import closing
 import requests
 from bs4 import BeautifulSoup
 
+import schema
+
 HERE = os.path.dirname(os.path.abspath(__file__))
 DB_PATH = os.path.join(HERE, "myclub_data.db")
 EXPORT_DIR = os.path.join(HERE, "export")
@@ -52,10 +61,8 @@ MEMBER_NAME = ""
 
 # Kanta SÄILYY ajojen välissä: tapahtumat, tiedotteet ja laskut päivitetään
 # (upsert) avaimella, vanhat säilyvät -> historia kertyy eteenpäin. Kurssit
-# (avoimet ilmoittautumiset) korvataan joka ajolla. --full / MYCLUB_FULL_SYNC=1
-# on mukana yhdenmukaisuuden vuoksi; myClub näyttää saman nykylistan (ei tarjoa
-# syvää menneisyyshistoriaa), joten alkutäyttö = ensimmäinen ajo.
-FULL_SYNC = (os.environ.get("MYCLUB_FULL_SYNC", "0") != "0") or ("--full" in sys.argv)
+# (avoimet ilmoittautumiset) korvataan joka ajolla. myClub näyttää saman
+# nykylistan (ei tarjoa syvää menneisyyshistoriaa), joten alkutäyttö = 1. ajo.
 
 WEEKDAYS_FI = ["Maanantai", "Tiistai", "Keskiviikko", "Torstai", "Perjantai",
                "Lauantai", "Sunnuntai"]
@@ -138,6 +145,9 @@ def _data_events(html):
 #  Kirjautuminen + haku
 # --------------------------------------------------------------------------- #
 class Myclub:
+    """Kirjautunut istunto. get_soup / get_events hakevat, tallentavat raa'an
+    HTML:n (jos MYCLUB_DUMP_RAW) ja jäsentävät — yhdessä paikassa."""
+
     def __init__(self):
         self.s = requests.Session()
         self.s.headers.update({
@@ -181,7 +191,21 @@ class Myclub:
         headers = {"X-Requested-With": "XMLHttpRequest", "Referer": BASE + "/flow/events"} if xhr else {}
         r = self.s.get(url, timeout=60, headers=headers)
         r.raise_for_status()
-        return r.text, r.url
+        return r.text
+
+    def get_soup(self, path, name=None, xhr=False):
+        """Hae polku, tallenna raaka HTML (jos name annettu) ja jäsennä soupiksi."""
+        html = self.get(path, xhr=xhr)
+        if name:
+            save_raw(name, html)
+        return soup_of(html)
+
+    def get_events(self, path, name=None):
+        """Hae polku, tallenna raaka HTML (jos name) ja poimi data-events JSON."""
+        html = self.get(path)
+        if name:
+            save_raw(name, html)
+        return _data_events(html)
 
 
 # --------------------------------------------------------------------------- #
@@ -189,9 +213,7 @@ class Myclub:
 # --------------------------------------------------------------------------- #
 def parse_events(mc):
     """Tapahtumat: lista (data-events JSON) + tarkat ajat details-endpointista."""
-    list_html, _ = mc.get("/flow/events?display_mode=list")
-    save_raw("events", list_html)
-    summaries = _data_events(list_html)
+    summaries = mc.get_events("/flow/events?display_mode=list", name="events")
     if not summaries:
         return []
     ids = [str(e["id"]) for e in summaries]
@@ -199,8 +221,7 @@ def parse_events(mc):
     # Kaikki tarkat tiedot yhdellä pyynnöllä
     det = {}
     try:
-        det_html, _ = mc.get("/flow/events/details?ids=" + ",".join(ids), xhr=True)
-        dsoup = soup_of(det_html)
+        dsoup = mc.get_soup("/flow/events/details?ids=" + ",".join(ids), xhr=True)
         for ev in dsoup.select(".event[data-event-id]"):
             eid = ev.get("data-event-id")
             day = clean(ev.select_one(".day").get_text()) if ev.select_one(".day") else ""
@@ -260,9 +281,7 @@ def parse_events(mc):
 
 
 def parse_notifications(mc):
-    html, _ = mc.get("/flow/notifications")
-    save_raw("notifications", html)
-    soup = soup_of(html)
+    soup = mc.get_soup("/flow/notifications", name="notifications")
     out = []
     for n in soup.select(".notification"):
         subj_el = n.select_one(".notification-subject")
@@ -295,9 +314,7 @@ def parse_notifications(mc):
 def parse_invoices(mc):
     out = []
     for status, path in [("avoin", "/flow/invoices"), ("maksettu", "/flow/invoices/paid")]:
-        html, _ = mc.get(path)
-        save_raw("invoices_%s" % status, html)
-        soup = soup_of(html)
+        soup = mc.get_soup(path, name="invoices_%s" % status)
         tbl = soup.select_one("table")
         if not tbl:
             continue
@@ -318,10 +335,8 @@ def parse_invoices(mc):
 
 
 def parse_courses(mc):
-    html, _ = mc.get("/flow/courses")
-    save_raw("courses", html)
     out = []
-    for e in _data_events(html):
+    for e in mc.get_events("/flow/courses", name="courses"):
         out.append({
             "id": str(e.get("id", "")),
             "name": e.get("name", ""),
@@ -333,28 +348,74 @@ def parse_courses(mc):
 
 
 # --------------------------------------------------------------------------- #
-#  Tallennus: SQLite
+#  Osiorekisteri: parseri + taulu + rivimuunnokset yhdessä paikassa
 # --------------------------------------------------------------------------- #
-# Kertyvät taulut (events, notifications, invoices) upsertataan avaimella ->
-# uudet lisätään, muuttuneet päivittyvät, vanhat säilyvät. Kurssit (avoimet
-# ilmoittautumiset) korvataan joka ajolla. Skeemaversion vaihtuessa paikallinen
-# kanta rakennetaan kerran uusiksi (auktoritatiivinen historia on D1:ssä).
-SCHEMA_VERSION = 2
-
-SCHEMA_SQL = """
-CREATE TABLE events (event_id TEXT PRIMARY KEY, name TEXT, group_name TEXT,
-                     category TEXT, venue TEXT, date TEXT, weekday TEXT, start TEXT,
-                     end TEXT, spots TEXT, month TEXT, starts_at TEXT);
-CREATE TABLE notifications (uid TEXT PRIMARY KEY, date TEXT, sender TEXT,
-                            subject TEXT, body TEXT);
-CREATE TABLE invoices (number TEXT PRIMARY KEY, status TEXT, due TEXT,
-                       amount TEXT, raw TEXT);
-CREATE TABLE courses (course_id TEXT, name TEXT, group_name TEXT, category TEXT, month TEXT);
-CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT);
-"""
+# Uusi osio lisätään hakuun, tallennukseen ja lukuun lisäämällä yksi Section
+# tähän listaan (Markdown-näkymä write_markdown on oma, tahallaan epäsäännöllinen
+# moduulinsa, eikä kuulu rekisteriin).
+class Section:
+    def __init__(self, key, table, label, parse, to_row, from_row,
+                 order=None, keep=None):
+        self.key = key          # avain data-dictissä (ja Markdownissa)
+        self.table = table      # schema-taulun nimi
+        self.label = label      # tulostusnimi lokiin
+        self.parse = parse      # (mc) -> tietuelista
+        self.to_row = to_row    # (record) -> {sarake: arvo}
+        self.from_row = from_row  # ({sarake: arvo}) -> record
+        self.order = order      # SELECTin ORDER BY luettaessa
+        self.keep = keep        # valinnainen: (record) -> bool (ohita jos False)
 
 
+SECTIONS = [
+    Section(
+        "events", "events", "tapahtumat",
+        parse=lambda mc: parse_events(mc),
+        to_row=lambda e: {"event_id": e["id"], "name": e["name"],
+                          "group_name": e["group"], "category": e["category"],
+                          "venue": e["venue"], "date": e["date"], "weekday": e["weekday"],
+                          "start": e["start"], "end": e["end"], "spots": e["spots"],
+                          "month": e["month"], "starts_at": e["starts_at"]},
+        from_row=lambda r: {"id": r["event_id"], "name": r["name"],
+                            "group": r["group_name"], "category": r["category"],
+                            "venue": r["venue"], "date": r["date"], "weekday": r["weekday"],
+                            "start": r["start"], "end": r["end"], "spots": r["spots"],
+                            "month": r["month"], "starts_at": r["starts_at"]},
+        order="date, start"),
+    Section(
+        "notifications", "notifications", "tiedotteet",
+        parse=lambda mc: parse_notifications(mc),
+        to_row=lambda n: {"uid": n["uid"], "date": n["date"], "sender": n["sender"],
+                          "subject": n["subject"], "body": n["body"]},
+        from_row=lambda r: {"uid": r["uid"], "date": r["date"], "sender": r["sender"],
+                            "subject": r["subject"], "body": r["body"]},
+        order="date DESC"),
+    Section(
+        "invoices", "invoices", "laskut",
+        parse=lambda mc: parse_invoices(mc),
+        keep=lambda i: bool(i["number"]),  # ilman numeroa ei vakaata avainta
+        to_row=lambda i: {"number": i["number"], "status": i["status"], "due": i["due"],
+                          "amount": i["amount"], "raw": i["raw"]},
+        from_row=lambda r: {"number": r["number"], "status": r["status"], "due": r["due"],
+                            "amount": r["amount"], "raw": r["raw"]},
+        order="due"),
+    Section(
+        "courses", "courses", "ilmoittautumiset",
+        parse=lambda mc: parse_courses(mc),
+        to_row=lambda co: {"course_id": co["id"], "name": co["name"],
+                           "group_name": co["group"], "category": co["category"],
+                           "month": co["month"]},
+        from_row=lambda r: {"id": r["course_id"], "name": r["name"],
+                            "group": r["group_name"], "category": r["category"],
+                            "month": r["month"]}),
+]
+
+
+# --------------------------------------------------------------------------- #
+#  Tallennus: SQLite  (kanta SÄILYY ajojen välissä; skeema schema.py:ssä)
+# --------------------------------------------------------------------------- #
 def ensure_schema(con):
+    """Luo taulut jos puuttuvat. Jos skeemaversio on vanha/puuttuu, rakennetaan
+    kanta uusiksi (kertaluonteisesti). Taulut tulevat schema.py:stä."""
     c = con.cursor()
     ver = None
     try:
@@ -362,36 +423,29 @@ def ensure_schema(con):
         ver = int(row[0]) if row and str(row[0]).isdigit() else None
     except sqlite3.Error:
         ver = None
-    if ver != SCHEMA_VERSION:
-        for t in ("events", "notifications", "invoices", "courses", "meta"):
-            c.execute("DROP TABLE IF EXISTS %s" % t)
-        c.executescript(SCHEMA_SQL)
-        c.execute("INSERT INTO meta (key, value) VALUES ('schema_version', ?)",
-                  (str(SCHEMA_VERSION),))
+    if ver != schema.SCHEMA_VERSION:
+        for name in schema.INSERT_ORDER:
+            c.execute("DROP TABLE IF EXISTS %s" % name)
+        c.executescript(schema.create_sql())
+        c.execute(schema.TABLE["meta"].insert_sql(),
+                  schema.TABLE["meta"].row({"key": "schema_version",
+                                            "value": str(schema.SCHEMA_VERSION)}))
         con.commit()
 
 
 def save_db(con, data):
     c = con.cursor()
-    for e in data["events"]:
-        c.execute("INSERT OR REPLACE INTO events VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
-                  (e["id"], e["name"], e["group"], e["category"], e["venue"],
-                   e["date"], e["weekday"], e["start"], e["end"], e["spots"],
-                   e["month"], e["starts_at"]))
-    for n in data["notifications"]:
-        c.execute("INSERT OR REPLACE INTO notifications VALUES (?,?,?,?,?)",
-                  (n["uid"], n["date"], n["sender"], n["subject"], n["body"]))
-    for i in data["invoices"]:
-        if not i["number"]:
-            continue  # ilman numeroa ei vakaata avainta -> ohitetaan
-        c.execute("INSERT OR REPLACE INTO invoices VALUES (?,?,?,?,?)",
-                  (i["number"], i["status"], i["due"], i["amount"], i["raw"]))
-    c.execute("DELETE FROM courses")
-    for co in data["courses"]:
-        c.execute("INSERT INTO courses VALUES (?,?,?,?,?)",
-                  (co["id"], co["name"], co["group"], co["category"], co["month"]))
-    c.execute("INSERT OR REPLACE INTO meta VALUES (?,?)", ("last_run", data["fetched_at"]))
-    c.execute("INSERT OR REPLACE INTO meta VALUES (?,?)", ("member", MEMBER_NAME))
+    for s in SECTIONS:
+        t = schema.TABLE[s.table]
+        if t.mode == "replace":
+            c.execute("DELETE FROM %s" % s.table)
+        for rec in data[s.key]:
+            if s.keep and not s.keep(rec):
+                continue
+            c.execute(t.insert_sql(), t.row(s.to_row(rec)))
+    meta = schema.TABLE["meta"]
+    c.execute(meta.insert_sql(), meta.row({"key": "last_run", "value": data["fetched_at"]}))
+    c.execute(meta.insert_sql(), meta.row({"key": "member", "value": MEMBER_NAME}))
 
 
 def write_db(path, data):
@@ -405,24 +459,12 @@ def write_db(path, data):
 
 def load_all(con):
     """Lue koko kannan sisältö (kaikki kertynyt data) vientejä varten."""
-    events = [{"id": r[0], "name": r[1], "group": r[2], "category": r[3], "venue": r[4],
-               "date": r[5], "weekday": r[6], "start": r[7], "end": r[8], "spots": r[9],
-               "month": r[10], "starts_at": r[11]}
-              for r in con.execute(
-                  "SELECT event_id,name,group_name,category,venue,date,weekday,start,"
-                  "end,spots,month,starts_at FROM events ORDER BY date, start")]
-    notifications = [{"uid": r[0], "date": r[1], "sender": r[2], "subject": r[3], "body": r[4]}
-                     for r in con.execute(
-                         "SELECT uid,date,sender,subject,body FROM notifications "
-                         "ORDER BY date DESC")]
-    invoices = [{"number": r[0], "status": r[1], "due": r[2], "amount": r[3], "raw": r[4]}
-                for r in con.execute(
-                    "SELECT number,status,due,amount,raw FROM invoices ORDER BY due")]
-    courses = [{"id": r[0], "name": r[1], "group": r[2], "category": r[3], "month": r[4]}
-               for r in con.execute(
-                   "SELECT course_id,name,group_name,category,month FROM courses")]
-    return {"events": events, "notifications": notifications,
-            "invoices": invoices, "courses": courses}
+    out = {}
+    for s in SECTIONS:
+        t = schema.TABLE[s.table]
+        rows = con.execute(t.select_sql(order=s.order)).fetchall()
+        out[s.key] = [s.from_row(dict(zip(t.columns, r))) for r in rows]
+    return out
 
 
 # --------------------------------------------------------------------------- #
@@ -494,24 +536,15 @@ def main():
     mc = Myclub()
     print("Kirjaudutaan myClubiin...")
     mc.login(user, pw)
-    mode = "TÄYSHAKU" if FULL_SYNC else "normaali (kanta säilyy, upsert)"
-    print("Kirjautuminen onnistui. Tila: %s\n" % mode)
+    print("Kirjautuminen onnistui. Tila: normaali (kanta säilyy, upsert)\n")
 
     fetched_at = dt.datetime.now().strftime("%Y-%m-%d %H:%M")
     data = {"fetched_at": fetched_at, "member": MEMBER_NAME}
 
-    print("Haetaan: tapahtumat")
-    data["events"] = parse_events(mc)
-    print("  tapahtumia=%d" % len(data["events"]))
-    print("Haetaan: tiedotteet")
-    data["notifications"] = parse_notifications(mc)
-    print("  tiedotteita=%d" % len(data["notifications"]))
-    print("Haetaan: laskut")
-    data["invoices"] = parse_invoices(mc)
-    print("  laskuja=%d" % len(data["invoices"]))
-    print("Haetaan: ilmoittautumiset")
-    data["courses"] = parse_courses(mc)
-    print("  ilmoittautumisia=%d" % len(data["courses"]))
+    for s in SECTIONS:
+        print("Haetaan: %s" % s.label)
+        data[s.key] = s.parse(mc)
+        print("  %s=%d" % (s.label, len(data[s.key])))
 
     # Tallennus (upsert yhtenä transaktiona; kanta säilyy, virheessä ei muuteta).
     os.makedirs(EXPORT_DIR, exist_ok=True)
